@@ -135,7 +135,7 @@ def get_moe_arch_config(config) -> MOEArchConfig:
             moe_layer_attr="mlp",
             router_attr="gate",
             experts_attr="experts",
-            weight_names=("gate_proj", "up_proj", "down_proj"),
+            weight_names=("gate_up_proj", "down_proj"),
             expert_num=config.n_routed_experts,
             intermediate_size=config.moe_intermediate_size,
             num_experts_per_tok=config.num_experts_per_tok,
@@ -147,7 +147,7 @@ def get_moe_arch_config(config) -> MOEArchConfig:
             moe_layer_attr="mlp",
             router_attr="gate",
             experts_attr="experts",
-            weight_names=("gate_proj", "up_proj", "down_proj"),
+            weight_names=("gate_up_proj", "down_proj"),
             expert_num=config.n_routed_experts,
             intermediate_size=config.moe_intermediate_size,
             num_experts_per_tok=config.num_experts_per_tok,
@@ -159,18 +159,29 @@ def get_moe_arch_config(config) -> MOEArchConfig:
             moe_layer_attr="mlp",
             router_attr="gate",
             experts_attr="experts",
-            weight_names=("gate_proj", "up_proj", "down_proj"),
+            weight_names=("gate_up_proj", "down_proj"),
             expert_num=config.num_experts,
             intermediate_size=config.moe_intermediate_size,
             num_experts_per_tok=config.num_experts_per_tok,
             has_shared_experts=getattr(config, "shared_expert_intermediate_size", 0) > 0,
         )
-    if "Mixtral" in arch:
+    elif "Qwen3_5Moe" in arch:
         return MOEArchConfig(
-            moe_layer_attr="block_sparse_moe",
+            moe_layer_attr="mlp",
             router_attr="gate",
             experts_attr="experts",
-            weight_names=("w1", "w3", "w2"),
+            weight_names=("gate_up_proj ", "down_proj"),
+            expert_num=config.text_config.num_experts,
+            intermediate_size=config.text_config.moe_intermediate_size,
+            num_experts_per_tok=config.text_config.num_experts_per_tok,
+            has_shared_experts=getattr(config.text_config, "shared_expert_intermediate_size", 0) > 0,
+        )
+    if "Mixtral" in arch:
+        return MOEArchConfig(
+            moe_layer_attr="mlp",
+            router_attr="gate",
+            experts_attr="experts",
+            weight_names=("gate_up_proj"),
             expert_num=config.num_local_experts,
             intermediate_size=config.intermediate_size,
             num_experts_per_tok=config.num_experts_per_tok,
@@ -878,8 +889,13 @@ def move_non_experts_to_gpu(
 
     for layer in layers:
         if hasattr(layer, "self_attn"):
+            if hasattr(layer, "layer_type"):
+                if layer.layer_type == "linear_attention":
+                    layer.linear_attn.to(device)
+                elif layer.layer_type == "full_attention":
+                    layer.self_attn.to(device)
+        else:
             layer.self_attn.to(device)
-
         if hasattr(layer, "input_layernorm"):
             layer.input_layernorm.to(device)
         if hasattr(layer, "post_attention_layernorm"):
@@ -923,11 +939,10 @@ def get_expert_device(model: nn.Module, moe_config: MOEArchConfig | None = None)
         experts = getattr(moe_module, moe_config.experts_attr, None)
         if not experts:
             continue
-        first_expert = experts[0]
-        gate_name = moe_config.weight_names[0]
-        gate_proj = getattr(first_expert, gate_name, None)
+        gate_up_name = moe_config.weight_names[0]
+        gate_proj = getattr(experts, gate_up_name, None)
         if gate_proj is not None:
-            return str(gate_proj.weight.device.type)
+            return str(gate_proj.device.type)
 
     return "unknown"
 
@@ -947,19 +962,14 @@ def extract_moe_weights(
     [expert_num, out_features, in_features].
     """
     experts = getattr(moe_module, moe_config.experts_attr)
-    gate_name, up_name, down_name = moe_config.weight_names
+    gate_up_name, down_name = moe_config.weight_names
 
     gather_params: list[torch.nn.Parameter] = []
-    for expert in experts:
-        for weight_name in (gate_name, up_name, down_name):
-            proj = getattr(expert, weight_name, None)
-            if proj is not None and hasattr(proj, "weight"):
-                # Handle PEFT LoRA wrapped modules
-                weight = proj.weight
-                if isinstance(weight, torch.Tensor):
-                    gather_params.append(weight)
-                elif hasattr(weight, "data"):
-                    gather_params.append(weight.data)
+    gate_up_proj = getattr(experts, gate_up_name)
+    down_proj = getattr(experts, down_name)
+    for expert_idx in range(0, moe_config.expert_num):
+        gather_params.append(gate_up_proj[expert_idx])
+        gather_params.append(down_proj[expert_idx])
 
     with _maybe_zero3_gathered_parameters(gather_params):
         gate_weights = []
@@ -968,22 +978,23 @@ def extract_moe_weights(
 
         for expert in experts:
             # Handle PEFT LoRA wrapped modules - get weight tensor properly
-            gate_proj = getattr(expert, gate_name)
-            up_proj_mod = getattr(expert, up_name)
+            gate_up_proj_mod = getattr(expert, gate_up_name)
             down_proj_mod = getattr(expert, down_name)
 
             # Get weight tensors, handling both regular Linear and PEFT LoRA wrapped
             def get_weight_tensor(mod):
-                weight = mod.weight
+                weight = mod
                 if isinstance(weight, torch.Tensor):
                     return weight.data
                 elif hasattr(weight, "data"):
                     return weight.data
                 else:
                     raise ValueError(f"Cannot extract weight from {type(mod)}, weight type={type(weight)}")
+                
+            gate_proj, up_proj = gate_up_proj_mod[expert_idx].chunk(2,dim=-1)
 
             gate_weights.append(get_weight_tensor(gate_proj))
-            up_weights.append(get_weight_tensor(up_proj_mod))
+            up_weights.append(get_weight_tensor(up_proj))
             down_weights.append(get_weight_tensor(down_proj_mod))
 
     gate_proj = torch.stack(gate_weights, dim=0)
@@ -1000,12 +1011,16 @@ def _clear_original_expert_weights(moe_module: nn.Module, moe_config: MOEArchCon
     experts = getattr(moe_module, moe_config.experts_attr, None)
     if experts is None:
         return
+    
+    params_list = []
+    for weight_name in moe_config.weight_names:
+        params_list.append(getattr(experts, weight_name))
 
     def _iter_weight_params():
-        for expert in experts:
-            for weight_name in moe_config.weight_names:
-                proj = getattr(expert, weight_name, None)
-                if proj is None or not hasattr(proj, "weight"):
+        for expert_idx in range(0, moe_config.expert_num):
+            for params in params_list:
+                proj = params[expert_idx]
+                if proj is None :
                     continue
 
                 parametrizations = getattr(proj, "parametrizations", None)
@@ -2423,7 +2438,8 @@ class KTMoELayerWrapper(nn.Module):
                     topk_weights = topk_weights.to(torch.bfloat16)
                 return topk_ids, topk_weights
 
-            router_logits = router(hidden_states.view(-1, self.hidden_size))
+            _, router_logits, selected_experts = router(hidden_states.view(-1, self.hidden_size))
+
             routing_weights = F.softmax(router_logits, dim=-1, dtype=torch.float32)
             topk_weights, topk_ids = torch.topk(routing_weights, self.moe_config.num_experts_per_tok, dim=-1)
             topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
